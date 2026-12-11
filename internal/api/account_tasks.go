@@ -295,7 +295,8 @@ func (s *server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 // handleLoginAccount 在账户任务中打开浏览器重新登录账户
 func (s *server) handleLoginAccount(w http.ResponseWriter, r *http.Request) {
 	var input struct {
-		View string `json:"view"`
+		View        string `json:"view"`
+		FlowConnect bool   `json:"flow_connect"`
 	}
 	if r.ContentLength != 0 {
 		if err := decodeJSON(r, &input); err != nil {
@@ -312,7 +313,7 @@ func (s *server) handleLoginAccount(w http.ResponseWriter, r *http.Request) {
 	s.startAccountTask(w, r, task, func(ctx context.Context, update accountTaskUpdate) {
 		defer release()
 		runAccountTaskItems(ctx, update, 1, func(ctx context.Context, _ int) (AdminAccount, error) {
-			return s.config.Admin.LoginAccount(ctx, id, view)
+			return s.config.Admin.LoginAccount(ctx, id, view, input.FlowConnect)
 		})
 	})
 }

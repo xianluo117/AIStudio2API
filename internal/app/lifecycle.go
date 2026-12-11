@@ -47,7 +47,7 @@ type generationAdmin interface {
 	UpdateAccount(context.Context, string, api.AccountInput) (api.AdminAccount, error)
 	SetAccountState(ctx context.Context, accountID string, state string) (api.AdminAccount, error)
 	DeleteAccount(context.Context, string) error
-	LoginAccount(context.Context, string, *camoufoxnative.LiveView) (api.AdminAccount, error)
+	LoginAccount(context.Context, string, *camoufoxnative.LiveView, bool) (api.AdminAccount, error)
 	VerifyAccount(context.Context, string, *camoufoxnative.LiveView) (api.AdminAccount, error)
 	RefreshAccount(context.Context, string) (api.AdminAccountRefresh, error)
 	StartService(context.Context) (api.AdminStatus, error)
@@ -145,6 +145,7 @@ type runtimeManager struct {
 	prompts        *promptdb.Store
 	states         api.StateStore
 	logs           *logOutput
+	flow           *flowBackend
 }
 
 // newRuntimeManager 创建进程级管理器与初始生成服务
@@ -154,10 +155,15 @@ func newRuntimeManager(
 	cfg config.Config,
 	overrides dataConfigOverrides,
 ) (*runtimeManager, error) {
+	flow, err := flowBackendFromEnv()
+	if err != nil {
+		return nil, err
+	}
 	requests := newRequestRegistry()
+	requests.flow = flow
 	manager := &runtimeManager{
 		lifecycle: ctx, configPath: configPath, activeManagement: cfg,
-		overrides: overrides, requests: requests, factory: buildRuntimeGeneration,
+		overrides: overrides, requests: requests, factory: buildRuntimeGeneration, flow: flow,
 	}
 	generation, err := manager.factory(ctx, ctx, cfg, requests)
 	if err != nil {
@@ -173,6 +179,9 @@ func newRuntimeManager(
 	manager.wireAccounts(generation)
 	if cfg.AutoStart {
 		manager.initial = generation
+	}
+	if flow != nil && flow.checkInterval != 0 {
+		go manager.runFlowCredits(ctx)
 	}
 	return manager, nil
 }
@@ -705,6 +714,7 @@ func (manager *runtimeManager) currentAdmin() generationAdmin {
 // wireAccounts 让生成服务的浏览器登录与导入在准备完成后经 accountAdmin 提交到提交时的当前生成服务
 func (manager *runtimeManager) wireAccounts(generation *runtimeGeneration) {
 	if admin, ok := generation.admin.(*runtimeAdmin); ok {
+		admin.flow = manager.flow
 		admin.accountCommit = func() (*runtimeAdmin, func()) {
 			target, done := manager.accountAdmin()
 			return target.(*runtimeAdmin), done
@@ -783,11 +793,11 @@ func (manager *runtimeManager) DeleteAccount(ctx context.Context, id string) err
 }
 
 // LoginAccount 等 Camoufox 就绪后重新登录账户，登录期间不阻止生成服务换代，结果提交到提交时的生成服务
-func (manager *runtimeManager) LoginAccount(ctx context.Context, id string, view *camoufoxnative.LiveView) (api.AdminAccount, error) {
+func (manager *runtimeManager) LoginAccount(ctx context.Context, id string, view *camoufoxnative.LiveView, connectFlow bool) (api.AdminAccount, error) {
 	if err := manager.prepareLoginCamoufox(ctx, id); err != nil {
 		return api.AdminAccount{}, err
 	}
-	return manager.currentAdmin().LoginAccount(ctx, id, view)
+	return manager.currentAdmin().LoginAccount(ctx, id, view, connectFlow)
 }
 
 // VerifyAccount 等 Camoufox 就绪后打开账户验证页并自动再核对，期间不阻止生成服务换代

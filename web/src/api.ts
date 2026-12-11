@@ -245,11 +245,11 @@ export const api = {
     }),
   deleteAccount: (id: string, keepalive: boolean) =>
     requestCommand(`/api/accounts/${encodeURIComponent(id)}`, { method: 'DELETE', keepalive }),
-  loginAccount: async (id: string, view: string) =>
+  loginAccount: async (id: string, view: string, flowConnect = false) =>
     (
       await requestJSON<AccountTaskResponse>(`/api/accounts/${encodeURIComponent(id)}/login`, {
         method: 'POST',
-        body: jsonBody({ view }),
+        body: jsonBody(flowConnect ? { view, flow_connect: true } : { view }),
       })
     ).task,
   verifyAccount: async (id: string, view: string) =>

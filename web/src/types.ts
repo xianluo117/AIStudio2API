@@ -33,6 +33,11 @@ export interface Account {
   models: string[]
   benefit_tier: string
   message: string
+  flow_status?: 'connected' | 'pending'
+  flow_credits?: number
+  // flow_credits_checked_at 是最近一次成功查询 Flow 余额或连接 Flow 的时间
+  flow_credits_checked_at?: string
+  flow_message?: string
   // pairing_renewed_at 是远程添加的账户最近一次由原电脑续签的时间
   pairing_renewed_at?: string
   // transition 是账户正在进行的后台操作：draining 停用收尾并关闭 Worker，syncing 同步模型目录，saving 保存配置，refreshing 立即刷新
@@ -97,6 +102,7 @@ export interface AccountLoginInput {
   proxy: string
   locale: string
   timezone: string
+  flow_connect?: boolean
 }
 
 export interface ChromeImportProfile {
@@ -211,6 +217,7 @@ export interface ServiceStatus {
   accounts: AccountCounters
   camoufox: PreparationStatus
   chrome_import: boolean
+  flow_enabled?: boolean
   // transition 是生成服务正在进行的启动或停止步骤
   transition?: ServiceTransition
   // transition_since 是进入当前步骤的时刻

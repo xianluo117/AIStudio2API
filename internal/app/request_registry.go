@@ -27,6 +27,7 @@ type requestRegistry struct {
 	firstEvents *firstEventStats
 	// accountsPublishMu 串行化管理端账户快照的读取与发布
 	accountsPublishMu sync.Mutex
+	flow              *flowBackend
 }
 
 type eventSubscriber struct {
@@ -532,5 +533,5 @@ func (registry *requestRegistry) publish(event api.AdminEvent) {
 func (registry *requestRegistry) publishAccounts(pool *aistudio.AccountPool, store *aistudio.AccountStore) {
 	registry.accountsPublishMu.Lock()
 	defer registry.accountsPublishMu.Unlock()
-	registry.publish(api.AdminEvent{Type: "accounts", Data: map[string]any{"accounts": adminAccountsSnapshot(pool, store)}})
+	registry.publish(api.AdminEvent{Type: "accounts", Data: map[string]any{"accounts": adminAccountsSnapshot(pool, store, registry.flow)}})
 }

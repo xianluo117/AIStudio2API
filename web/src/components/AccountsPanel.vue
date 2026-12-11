@@ -73,6 +73,7 @@ const props = defineProps<{
   error: string
   // chromeImport 表示服务所在平台能从 Chrome 导入账户
   chromeImport: boolean
+  flowEnabled: boolean
   // camoufox 是 Camoufox 的准备状态，浏览器登录等待下载时在任务行显示进度
   camoufox: PreparationStatus | undefined
   // models 与 cooldowns 是实时模型目录与模型冷却，供账户的模型对话框显示
@@ -92,6 +93,7 @@ const { commitDelete } = useConsole()
 const defaultAccountLocale = navigator.language
 const showEditor = ref(false)
 const showBrowserLogin = ref(false)
+const connectFlowOnLogin = ref(false)
 const showChromeImport = ref(false)
 const showCookieImport = ref(false)
 const cookieText = ref('')
@@ -748,6 +750,7 @@ function closeEditor(): void {
 async function openBrowserLogin(): Promise<void> {
   captureAddModalTrigger()
   await commitDelete()
+  connectFlowOnLogin.value = false
   showBrowserLogin.value = true
 }
 
@@ -927,7 +930,13 @@ function viewerUnavailable(): void {
 // beginBrowserLogin 在账户任务中启动浏览器登录并关闭登录设置
 function beginBrowserLogin(): Promise<void> {
   return runAction('browser-login', async () => {
-    openViewer(await api.createAccount({ ...accountEnvironment }, newViewID()))
+    const input = { ...accountEnvironment }
+    openViewer(
+      await api.createAccount(
+        props.flowEnabled && connectFlowOnLogin.value ? { ...input, flow_connect: true } : input,
+        newViewID(),
+      ),
+    )
     showBrowserLogin.value = false
   })
 }
@@ -1431,9 +1440,9 @@ async function changeState(account: Account, state: 'ready' | 'disabled'): Promi
 }
 
 // loginAccount 在账户任务中打开浏览器重新登录账户
-function loginAccount(account: Account): Promise<void> {
+function loginAccount(account: Account, flowConnect = false): Promise<void> {
   return runAction(`login:${account.id}`, async () => {
-    openViewer(await api.loginAccount(account.id, newViewID()))
+    openViewer(await api.loginAccount(account.id, newViewID(), props.flowEnabled && flowConnect))
   })
 }
 
@@ -1991,6 +2000,67 @@ watch(
                   class="block truncate text-xs text-gray-400 lg:hidden"
                   >{{ transitionOperation(account) }}</span
                 >
+                <div
+                  v-if="flowEnabled"
+                  class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs"
+                >
+                  <span
+                    :class="
+                      account.flow_status === 'connected' ? 'text-green-400' : 'text-gray-400'
+                    "
+                  >
+                    {{
+                      t(
+                        account.flow_status === 'connected'
+                          ? 'accounts.flowConnected'
+                          : 'accounts.flowPending',
+                      )
+                    }}
+                  </span>
+                  <span
+                    v-if="account.flow_credits !== undefined"
+                    class="text-gray-500 tabular-nums"
+                  >
+                    {{
+                      t('accounts.flowCredits').replace(
+                        '{credits}',
+                        account.flow_credits.toLocaleString(locale),
+                      )
+                    }}
+                  </span>
+                  <time
+                    v-if="account.flow_credits !== undefined && account.flow_credits_checked_at"
+                    :datetime="account.flow_credits_checked_at"
+                    class="text-gray-500 tabular-nums"
+                  >
+                    {{
+                      t('accounts.flowCreditsCheckedAt').replace(
+                        '{time}',
+                        new Date(account.flow_credits_checked_at).toLocaleString(locale, {
+                          month: 'numeric',
+                          day: 'numeric',
+                          hour: '2-digit',
+                          minute: '2-digit',
+                          hour12: false,
+                        }),
+                      )
+                    }}
+                  </time>
+                  <button
+                    v-if="account.flow_message"
+                    type="button"
+                    :class="reasonClass"
+                    @click="
+                      reason = {
+                        title: account.label,
+                        kind: 'Google Flow',
+                        text: account.flow_message,
+                      }
+                    "
+                  >
+                    {{ t('accounts.reason') }}
+                  </button>
+                </div>
                 <template
                   v-if="
                     downloadingRelogins.has(account.id) || downloadingVerifications.has(account.id)
@@ -2210,6 +2280,32 @@ watch(
                 {{ t('accounts.verify') }}
               </button>
               <button
+                v-if="flowEnabled"
+                class="rounded border border-line px-2 py-1 text-xs text-gray-300 transition hover:bg-raised disabled:opacity-50"
+                type="button"
+                :disabled="
+                  pendingAction !== '' ||
+                  reloggingAccounts.has(account.id) ||
+                  verifyingAccounts.has(account.id) ||
+                  refreshing.has(account.id) ||
+                  queued.has(account.id) ||
+                  !account.enabled ||
+                  account.transition !== undefined
+                "
+                :aria-busy="
+                  pendingAction === `login:${account.id}` || reloggingAccounts.has(account.id)
+                "
+                @click="loginAccount(account, true)"
+              >
+                {{
+                  t(
+                    account.flow_status === 'connected'
+                      ? 'accounts.flowReconnect'
+                      : 'accounts.flowConnect',
+                  )
+                }}
+              </button>
+              <button
                 v-tooltip="t(queued.has(account.id) ? 'accounts.queued' : 'accounts.refresh')"
                 type="button"
                 :class="[accountIconClass, 'hover:text-gray-200']"
@@ -2419,6 +2515,15 @@ watch(
               </div>
               <div class="space-y-4">
                 <AccountEnvironmentFields :model-value="accountEnvironment" />
+                <label v-if="flowEnabled" class="flex items-center gap-2 text-sm text-gray-300">
+                  <input
+                    v-model="connectFlowOnLogin"
+                    class="h-4 w-4 accent-blue-600"
+                    type="checkbox"
+                    :disabled="pendingAction === 'browser-login'"
+                  />
+                  {{ t('accounts.flowConnectWithBrowser') }}
+                </label>
               </div>
               <div class="mt-6 flex gap-2">
                 <button

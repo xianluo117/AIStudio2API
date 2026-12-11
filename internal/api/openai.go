@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
+	"github.com/Mag1cFall/AIStudio2API/internal/flow2api"
 )
 
 type chatRequest struct {
@@ -188,23 +189,61 @@ func (s *server) publicModels(w http.ResponseWriter, r *http.Request) ([]aistudi
 }
 
 func (s *server) handleOpenAIModels(w http.ResponseWriter, r *http.Request) {
-	models, ok := s.publicModels(w, r)
-	if !ok {
-		return
+	anthropic := r.Header.Get("Anthropic-Version") != ""
+	flowImages := !anthropic && s.flowImageAllowed(r)
+	flowVideo := !anthropic && s.flowVideoAllowed(r)
+	var models []aistudio.Model
+	if flowImages || flowVideo {
+		// An unavailable Studio pool must not hide the independently configured Flow model.
+		studioModels, err := s.service.Models(r.Context())
+		if r.Context().Err() != nil {
+			return
+		}
+		if err == nil {
+			models = s.searchModels(studioModels)
+		}
+	} else {
+		var ok bool
+		models, ok = s.publicModels(w, r)
+		if !ok {
+			return
+		}
 	}
-	if r.Header.Get("Anthropic-Version") != "" {
+	if anthropic {
 		writeAnthropicModels(w, r, models)
 		return
 	}
-	data := make([]map[string]any, 0, len(models))
+	data := make([]map[string]any, 0, len(models)+2)
 	for _, model := range models {
 		data = append(data, openAIModelObject(model))
+	}
+	if flowImages {
+		data = append(data, flowImageModelObject())
+	}
+	if flowVideo {
+		data = append(data, flowVideoModelObject())
 	}
 	writeJSON(w, http.StatusOK, officialOrder("openai", map[string]any{"object": "list", "data": data}))
 }
 
 // handleOpenAIModel 返回实时目录中的单模型或协议化错误
 func (s *server) handleOpenAIModel(w http.ResponseWriter, r *http.Request) {
+	if r.PathValue("model") == flow2api.PublicVideoModel && r.Header.Get("Anthropic-Version") == "" {
+		if !s.flowVideoAllowed(r) {
+			writeOpenAIError(w, http.StatusNotFound, "model_not_found", "Flow video model is unavailable for this request")
+			return
+		}
+		writeJSON(w, http.StatusOK, officialOrder("openai", flowVideoModelObject()))
+		return
+	}
+	if r.PathValue("model") == flow2api.PublicModel && r.Header.Get("Anthropic-Version") == "" {
+		if !s.flowImageAllowed(r) {
+			writeOpenAIError(w, http.StatusNotFound, "model_not_found", "Flow image model is unavailable for this request")
+			return
+		}
+		writeJSON(w, http.StatusOK, officialOrder("openai", flowImageModelObject()))
+		return
+	}
 	models, ok := s.publicModels(w, r)
 	if !ok {
 		return

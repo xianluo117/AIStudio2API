@@ -268,6 +268,9 @@ type IsolatedLoginRequest struct {
 	CheckVerification  func(context.Context, StorageState) (bool, error)
 	OnVerifyStep       func(string)
 	VerifyPollInterval time.Duration
+	// FlowConnect 验证 Flow Cookie 所属账号并连接 Flow；为空时只登录 AI Studio。
+	// cookieJSON 仅在回调期间有效，返回错误须脱敏。
+	FlowConnect func(ctx context.Context, studioEmail string, cookieJSON []byte) error
 }
 
 // IsolatedLoginResult 返回独立浏览器导出的认证状态
@@ -280,6 +283,8 @@ type IsolatedLoginResult struct {
 	Saved               bool
 	VerificationPending bool
 	VerificationError   string
+	// FlowError 单独报告 Flow 连接失败，不影响已完成的 AI Studio 登录。
+	FlowError error
 }
 
 // IsolatedLoginDriver 定义独立浏览器登录

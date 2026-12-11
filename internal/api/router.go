@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
+	"github.com/Mag1cFall/AIStudio2API/internal/flow2api"
 )
 
 // Config 定义公开 API 服务配置
@@ -48,6 +49,12 @@ type Config struct {
 	States StateStore
 	// VoicesDir 是 Voice Design 自定义声音的保存目录
 	VoicesDir string
+	// FlowImages is an optional Flow2API image transport and its independent public API key allowlist.
+	FlowImages func(context.Context, flow2api.ImageRequest) (flow2api.Image, error)
+	FlowVideo  func(context.Context, flow2api.VideoRequest) ([]byte, error)
+	// FlowContext governs asynchronous Flow video work. Without a lifecycle, video is disabled.
+	FlowContext context.Context
+	FlowAPIKeys string
 }
 
 // ResponseModes 是生成请求的响应方式设置
@@ -77,6 +84,7 @@ type server struct {
 	voices *voiceStore
 	// voiceRankings 是各声音描述的预置音色排名
 	voiceRankings voiceRankings
+	flowVideos    *flowVideoStore
 }
 
 var idSequence atomic.Uint64
@@ -87,6 +95,9 @@ func NewHandler(service aistudio.Service, config Config) http.Handler {
 		service: service, config: config, responseStates: newResponseStateStore(config.States), uploads: newGeminiUploads(), caches: newGeminiCaches(),
 		thoughtSignatures: newThoughtSignatureStore(), pairing: &pairingTokens{}, loginViews: &loginViews{}, accountTasks: &accountTasks{},
 		media: &mediaStore{dir: config.MediaDir, limit: config.MediaLimit}, voices: &voiceStore{dir: config.VoicesDir},
+	}
+	if config.FlowVideo != nil && config.FlowContext != nil {
+		s.flowVideos = newFlowVideoStore(config.FlowContext)
 	}
 	if config.MediaDir != "" {
 		if err := s.media.trim(); err != nil {
@@ -232,6 +243,12 @@ func waitLaunchMiddleware(wait func(context.Context), catalogRead func(*http.Req
 
 // catalogRead 判断请求是否为已发布的公开目录能回答的模型查询：目录非空时的模型列表，或目录中已有该模型的单模型查询
 func (s *server) catalogRead(r *http.Request) bool {
+	// Flow tasks run independently of Studio startup. The POST handler waits only for Studio models.
+	if s.flowVideos != nil && ((r.Method == http.MethodPost && r.URL.Path == "/v1/videos") ||
+		strings.HasPrefix(r.URL.Path, "/v1/videos/"+flowVideoIDPrefix) ||
+		(r.Method == http.MethodGet && r.URL.Path == "/v1/models/"+flow2api.PublicVideoModel)) {
+		return true
+	}
 	path := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/v1beta"), "/v1")
 	if r.Method != http.MethodGet || path != "/models" && (!strings.HasPrefix(path, "/models/") || strings.Contains(path, "/operations/")) {
 		return false

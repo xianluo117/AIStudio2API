@@ -54,6 +54,7 @@ func (driver *NativeLoginDriver) Login(ctx context.Context, request IsolatedLogi
 		View:               request.View,
 		OnVerifyStep:       request.OnVerifyStep,
 		VerifyPollInterval: request.VerifyPollInterval,
+		FlowConnect:        request.FlowConnect,
 	}
 	if request.OnLoggedIn != nil {
 		options.OnLoggedIn = func(callbackCtx context.Context, raw camoufoxnative.LoginResult) error {
@@ -89,6 +90,7 @@ func (driver *NativeLoginDriver) Login(ctx context.Context, request IsolatedLogi
 		StorageState: state, Email: result.Email, VerifiedAt: result.VerifiedAt,
 		DriveError: result.DriveError, CloseError: result.CloseError,
 		Saved: result.Saved, VerificationPending: result.VerificationPending, VerificationError: result.VerificationError,
+		FlowError: result.FlowError,
 	}, nil
 }
 

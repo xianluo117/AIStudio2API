@@ -23,12 +23,13 @@ import (
 	"time"
 
 	// x/image/webp 为 image.Decode 注册 WebP 解码器
-	_ "golang.org/x/image/webp"
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
+	"github.com/Mag1cFall/AIStudio2API/internal/flow2api"
 	"github.com/Mag1cFall/AIStudio2API/internal/imagecodec"
 	jpegdecode "github.com/Mag1cFall/AIStudio2API/internal/imagecodec/jpeg"
 	"github.com/Mag1cFall/AIStudio2API/internal/imagecodec/libwebp"
 	"golang.org/x/image/draw"
+	_ "golang.org/x/image/webp"
 )
 
 type openAIImageRequest struct {
@@ -65,11 +66,19 @@ func (s *server) handleOpenAIImages(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	if strings.TrimPrefix(strings.TrimSpace(request.Model), "models/") == flow2api.PublicModel {
+		s.writeFlowImage(w, r, request)
+		return
+	}
 	s.writeOpenAIImages(w, r, request, nil, "image_generation")
 }
 
 // writeOpenAIImages 按 n 生成图片并写入 OpenAI 图片响应，inputs 为写在提示词之前的参考图片与说明，流式时每张图片发送一个 <event>.completed 事件
 func (s *server) writeOpenAIImages(w http.ResponseWriter, r *http.Request, request openAIImageRequest, inputs []aistudio.Part, event string) {
+	if strings.TrimPrefix(strings.TrimSpace(request.Model), "models/") == flow2api.PublicModel {
+		writeOpenAIError(w, http.StatusNotFound, "model_not_found", "Flow is only available on /v1/images/generations")
+		return
+	}
 	if strings.TrimSpace(request.Prompt) == "" {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "prompt is required")
 		return

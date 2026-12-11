@@ -31,7 +31,7 @@ type AdminService interface {
 	UpdateAccount(context.Context, string, AccountInput) (AdminAccount, error)
 	SetAccountState(ctx context.Context, accountID string, state string) (AdminAccount, error)
 	DeleteAccount(context.Context, string) error
-	LoginAccount(context.Context, string, *camoufoxnative.LiveView) (AdminAccount, error)
+	LoginAccount(context.Context, string, *camoufoxnative.LiveView, bool) (AdminAccount, error)
 	VerifyAccount(context.Context, string, *camoufoxnative.LiveView) (AdminAccount, error)
 	RefreshAccount(context.Context, string) (AdminAccountRefresh, error)
 	StartService(context.Context) (AdminStatus, error)
@@ -61,6 +61,7 @@ type AdminStatus struct {
 	Accounts       AdminAccountCounts         `json:"accounts"`
 	Camoufox       camoufoxnative.Preparation `json:"camoufox"`
 	ChromeImport   bool                       `json:"chrome_import"`
+	FlowEnabled    bool                       `json:"flow_enabled,omitempty"`
 	// Transition 是生成服务正在进行的启动或停止步骤，没有时省略
 	// 启动：probe_proxies 检测代理池，wait_camoufox 等待 Camoufox 下载，wait_catalog 等待首个账户读取模型目录，start_prewarm 开始预热 WAA Worker
 	// 停止：cancel_requests 停止在途请求，wait_catalog_stop 等待模型目录同步停止，close_workers 关闭 WAA Worker
@@ -204,18 +205,22 @@ type AdminAccountCounts struct {
 
 // AdminAccount 表示管理端账户摘要
 type AdminAccount struct {
-	ID          string   `json:"id"`
-	Label       string   `json:"label"`
-	Note        string   `json:"note,omitempty"`
-	Enabled     bool     `json:"enabled"`
-	State       string   `json:"state"`
-	Proxy       string   `json:"proxy"`
-	Egress      string   `json:"egress"`
-	Locale      string   `json:"locale"`
-	Timezone    string   `json:"timezone"`
-	Models      []string `json:"models"`
-	BenefitTier string   `json:"benefit_tier"`
-	Message     string   `json:"message"`
+	ID                   string     `json:"id"`
+	Label                string     `json:"label"`
+	Note                 string     `json:"note,omitempty"`
+	Enabled              bool       `json:"enabled"`
+	State                string     `json:"state"`
+	Proxy                string     `json:"proxy"`
+	Egress               string     `json:"egress"`
+	Locale               string     `json:"locale"`
+	Timezone             string     `json:"timezone"`
+	Models               []string   `json:"models"`
+	BenefitTier          string     `json:"benefit_tier"`
+	Message              string     `json:"message"`
+	FlowStatus           string     `json:"flow_status,omitempty"`
+	FlowCredits          *int       `json:"flow_credits,omitempty"`
+	FlowMessage          string     `json:"flow_message,omitempty"`
+	FlowCreditsCheckedAt *time.Time `json:"flow_credits_checked_at,omitempty"`
 
 	// PairingRenewedAt 是远程配对账户最近一次由原电脑续签的时间，没有经配对续签时省略
 	PairingRenewedAt *time.Time `json:"pairing_renewed_at,omitempty"`
@@ -285,9 +290,10 @@ type AccountInput struct {
 
 // AccountCreateInput 表示浏览器登录的账户环境
 type AccountCreateInput struct {
-	Proxy    string `json:"proxy"`
-	Locale   string `json:"locale"`
-	Timezone string `json:"timezone"`
+	Proxy       string `json:"proxy"`
+	Locale      string `json:"locale"`
+	Timezone    string `json:"timezone"`
+	FlowConnect bool   `json:"flow_connect,omitempty"`
 }
 
 // CookieImportInput 表示识别 Cookie 中账户时提交的 Cookie 文本与出口代理

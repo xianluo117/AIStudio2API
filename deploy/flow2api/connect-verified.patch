@@ -1,0 +1,549 @@
+diff --git a/src/api/admin.py b/src/api/admin.py
+--- a/src/api/admin.py
++++ b/src/api/admin.py
+@@ -16,6 +16,7 @@
+ import urllib.error
+ import urllib.request
+ from urllib.parse import urlparse
++from weakref import WeakValueDictionary
+ from curl_cffi.requests import AsyncSession
+ from ..core.auth import AuthManager
+ from ..core.database import Database
+@@ -39,6 +40,6 @@
+     start_runtime_prepare,
+ )
+ from ..core.monitoring import build_public_health_snapshot
+-from ..services.token_manager import TokenManager
++from ..services.token_manager import TokenManager, VerifiedFlowAccountMismatch
+ from ..services.proxy_manager import ProxyManager
+ from ..services.concurrency_manager import ConcurrencyManager
+@@ -55,6 +56,7 @@
+ proxy_manager: ProxyManager = None
+ db: Database = None
+ concurrency_manager: Optional[ConcurrencyManager] = None
+ captcha_runtime_prepare_tasks: Dict[str, asyncio.Task] = {}
++_connect_verified_locks = WeakValueDictionary()
+ 
+ # Store active admin session tokens (in production, use Redis or database)
+@@ -1327,7 +1329,161 @@
+     except Exception as e:
+         raise HTTPException(status_code=400, detail=str(e))
+ 
+ 
++@router.post("/api/tokens/connect-verified")
++async def connect_verified(request: Request, _: str = Depends(verify_admin_token)):
++    """Save a Flow session only after verifying its expected account identity."""
++    # Do not echo malformed input (including cookies) in validation responses.
++    try:
++        payload = await request.json()
++    except ValueError:
++        raise HTTPException(status_code=400, detail="Invalid connection payload") from None
++    if not isinstance(payload, dict):
++        raise HTTPException(status_code=400, detail="Invalid connection payload")
++    cookies = payload.get("google_cookies")
++    expected = payload.get("expected_email")
++    if not isinstance(cookies, str) or not 0 < len(cookies) <= 524288 or not cookies.strip():
++        raise HTTPException(status_code=400, detail="Invalid google_cookies")
++    if not isinstance(expected, str) or len(expected) > 254:
++        raise HTTPException(status_code=400, detail="Invalid expected_email")
++    expected = expected.strip().lower()
++    if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", expected) or expected.endswith("@flow.local"):
++        raise HTTPException(status_code=400, detail="Invalid expected_email")
++
++    # Serialize this endpoint's connect/reconnect operations per email in one worker.
++    lock = _connect_verified_locks.setdefault(expected, asyncio.Lock())
++    async with lock:
++        try:
++            identity = await token_manager.detect_account_identity(cookies)
++            email = identity["email"].strip().lower()
++            verified_cookies = identity["google_cookies"]
++            st = identity["st"]
++        except Exception:
++            raise HTTPException(status_code=400, detail="Could not verify Flow session") from None
++        if email != expected:
++            raise HTTPException(status_code=409, detail="Flow account does not match expected_email")
++        if not verified_cookies or not st:
++            raise HTTPException(status_code=400, detail="Could not verify Flow session")
++
++        try:
++            matches = [
++                token for token in await token_manager.get_all_tokens()
++                if str(token.email or "").strip().lower() == email
++            ]
++            if len(matches) > 1:
++                raise VerifiedFlowAccountMismatch()
++            if matches:
++                existing = matches[0]
++                result = await token_manager.flow_client.st_to_at(
++                    st, google_cookies=verified_cookies,
++                )
++                # Current Flow's conversion doesn't supply an email. If a
++                # backend does supply one, it must not contradict detection.
++                result_email = str((result.get("user") or {}).get("email") or "").strip().lower()
++                if result_email and result_email != email:
++                    raise VerifiedFlowAccountMismatch()
++                expires = result.get("expires")
++                await token_manager.update_token(
++                    token_id=existing.id,
++                    st=st,
++                    at=result["access_token"],
++                    at_expires=datetime.fromisoformat(expires.replace("Z", "+00:00")) if expires else None,
++                    google_cookies=verified_cookies,
++                    auto_enable_on_update=False,
++                    preserve_rate_limit=True,
++                    credits=result.get("credits"),
++                    user_paygate_tier=result.get("userPaygateTier"),
++                )
++                await token_manager.mark_cookie_validated(existing.id)
++                saved = await token_manager.get_token(existing.id)
++            else:
++                saved = await token_manager.add_token(
++                    st=st, google_cookies=verified_cookies,
++                    login_account=email, verified_email=email, protocol_mode="protocol",
++                )
++                if concurrency_manager:
++                    await concurrency_manager.reset_token(
++                        saved.id,
++                        image_concurrency=saved.image_concurrency,
++                        video_concurrency=saved.video_concurrency,
++                    )
++        except VerifiedFlowAccountMismatch:
++            raise HTTPException(status_code=409, detail="Flow account identity conflict") from None
++        except Exception:
++            raise HTTPException(status_code=502, detail="Could not save verified Flow session") from None
++
++        return {
++            "success": True,
++            "token": {"id": saved.id, "email": email, "credits": saved.credits},
++        }
++
++
++def _credits_account(tokens, token_id, expected):
++    """Match both identity fields, treating even a disabled duplicate as ambiguous."""
++    def emails(token):
++        return {value.strip().lower() for value in (token.email, token.login_account)
++                if value and value.strip()}
++
++    candidates = [token for token in tokens if expected in emails(token)]
++    if token_id is None:
++        if not candidates:
++            raise HTTPException(status_code=404, detail="Flow account not found")
++        token = candidates[0]
++    else:
++        token = next((token for token in tokens if token.id == token_id), None)
++        if token is None:
++            raise HTTPException(status_code=404, detail="Flow account not found")
++    if len(candidates) != 1 or emails(token) != {expected} or not token.is_active:
++        raise HTTPException(status_code=409, detail="Flow account identity conflict or disabled")
++    return token
++
++
++def _credits_snapshot(token):
++    return (token.id, token.created_at, token.st, token.at, token.google_cookies,
++            token.email, token.login_account, token.proxy_url)
++
++
++@router.post("/api/tokens/credits-verified")
++async def credits_verified(request: Request, _: str = Depends(verify_admin_token)):
++    """Return a verified live balance without changing account state or generating."""
++    try:
++        payload = await request.json()
++    except ValueError:
++        raise HTTPException(status_code=400, detail="Invalid credits payload") from None
++    if not isinstance(payload, dict):
++        raise HTTPException(status_code=400, detail="Invalid credits payload")
++    token_id = payload.get("id")
++    # Only omission enables migration of older gateways without a saved ID.
++    if "id" in payload and (type(token_id) is not int or not 0 < token_id <= 2**63 - 1):
++        raise HTTPException(status_code=400, detail="Invalid Flow account id")
++    expected = payload.get("expected_email")
++    if not isinstance(expected, str) or len(expected) > 254:
++        raise HTTPException(status_code=400, detail="Invalid expected_email")
++    expected = expected.strip().lower()
++    if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", expected) or expected.endswith("@flow.local"):
++        raise HTTPException(status_code=400, detail="Invalid expected_email")
++
++    try:
++        token = _credits_account(await token_manager.get_all_tokens(), token_id, expected)
++        try:
++            balance = await token_manager.read_verified_credits(token, expected)
++        except VerifiedFlowAccountMismatch:
++            raise
++        except Exception:
++            raise RuntimeError("Verified Flow credits read failed") from None
++        current = _credits_account(await token_manager.get_all_tokens(), token.id, expected)
++        if _credits_snapshot(current) != _credits_snapshot(token):
++            raise VerifiedFlowAccountMismatch()
++    except HTTPException:
++        raise
++    except VerifiedFlowAccountMismatch:
++        raise HTTPException(status_code=409, detail="Flow account identity conflict") from None
++    except Exception:
++        raise HTTPException(status_code=502, detail="Could not read verified Flow credits") from None
++
++    return {"success": True, "token": {"id": token.id, "email": expected, "credits": balance}}
++
++
+ @router.post("/api/tokens/import")
+ async def import_tokens(
+     request: ImportTokensRequest, token: str = Depends(verify_admin_token)
+diff --git a/src/services/token_manager.py b/src/services/token_manager.py
+--- a/src/services/token_manager.py
++++ b/src/services/token_manager.py
+@@ -13,6 +13,10 @@
+ from .flow_client import FlowClient
+ from .proxy_manager import ProxyManager
+ 
+ 
++class VerifiedFlowAccountMismatch(ValueError):
++    """A session or stored account conflicts with the verified Flow identity."""
++
++
+ class TokenManager:
+     """Token lifecycle manager with AT auto-refresh"""
+@@ -390,6 +394,7 @@
+         login_password: Optional[str] = None,
+         proxy_url: Optional[str] = None,
+         auto_refresh_enabled: bool = True,
+         refresh_interval_minutes: int = 30,
++        verified_email: Optional[str] = None,
+     ) -> Token:
+         """Add a new token and prepare its pooled projects."""
+@@ -413,6 +418,12 @@
+             expires = result.get("expires")
+             user_info = result.get("user", {})
+             email = user_info.get("email", "") or str(login_account or "").strip()
++            if verified_email is not None:
++                result_email = str(user_info.get("email") or "").strip().lower()
++                if result_email and result_email != verified_email:
++                    raise VerifiedFlowAccountMismatch()
++                email = verified_email
++                login_account = verified_email
+             if not email and google_cookies:
+                 # 新版 Flow 的会话接口不返回账号信息，直接从 Cookie 读取真实登录邮箱。
+                 try:
+@@ -582,6 +589,9 @@
+         proxy_url: Optional[str] = None,
+         auto_refresh_enabled: Optional[bool] = None,
+         refresh_interval_minutes: Optional[int] = None,
+         auto_enable_on_update: bool = True,
++        preserve_rate_limit: bool = False,
++        credits: Optional[int] = None,
++        user_paygate_tier: Optional[str] = None,
+     ):
+         """Update token (支持修改project_id和project_name)
+@@ -639,6 +649,10 @@
+             update_fields["refresh_interval_minutes"] = (
+                 self._normalize_refresh_interval(refresh_interval_minutes)
+             )
++        if credits is not None:
++            update_fields["credits"] = credits
++        if user_paygate_tier is not None:
++            update_fields["user_paygate_tier"] = user_paygate_tier
+ 
+         # 检查token是否因429被禁用，如果是且未过期，则清空429状态
+         token = await self.db.get_token(token_id)
+@@ -650,7 +664,7 @@
+             update_fields["ban_reason"] = None
+             update_fields["banned_at"] = None
+ 
+-        if token and token.ban_reason == "429_rate_limit":
++        if not preserve_rate_limit and token and token.ban_reason == "429_rate_limit":
+             # 检查token是否过期
+             is_expired = False
+             if token.at_expires:
+@@ -1044,6 +1058,28 @@
+             "st": session_token,
+         }
+ 
++    async def read_verified_credits(self, token: Token, expected_email: str) -> int:
++        """Verify and use one captured cookie jar; never refresh from the DB by ID."""
++        identity = await self.detect_account_identity(
++            token.google_cookies, proxy_url=token.proxy_url,
++        )
++        if str(identity.get("email") or "").strip().lower() != expected_email:
++            raise VerifiedFlowAccountMismatch()
++        cookies = str(identity.get("google_cookies") or "").strip()
++        if not cookies:
++            raise ValueError("Verified Flow session has no cookies")
++        result = await self._flow_call_for_token(
++            token,
++            lambda: self.flow_client.get_credits(
++                token.at, google_cookies=cookies, raise_on_error=True,
++            ),
++        )
++        # Defend against a missing or invalid balance even if a caller overrides get_credits.
++        balance = result.get("credits")
++        if type(balance) is not int or balance < 0:
++            raise ValueError("Invalid Flow credits balance")
++        return balance
++
+     async def mark_cookie_validated(
+         self, token_id: int, email: Optional[str] = None
+     ) -> None:
+diff --git a/src/services/flow_current.py b/src/services/flow_current.py
+--- a/src/services/flow_current.py
++++ b/src/services/flow_current.py
+@@ -200,6 +200,8 @@
+         at: str = "",
+         google_cookies: Optional[str] = None,
+         token_id: Optional[int] = None,
++        *,
++        raise_on_error: bool = False,
+     ) -> dict:
+         payload = await self._current_rpc(
+             rpc_id="nzlxg",
+@@ -209,14 +211,17 @@
+             token_id=token_id,
+         )
+         values = payload if isinstance(payload, list) else []
+-        credits = next(
++        raw_balance = next(
+             (
+-                int(value)
++                value
+                 for value in values
+                 if isinstance(value, (int, float)) and not isinstance(value, bool)
+             ),
+-            0,
++            None,
+         )
++        if raise_on_error and (type(raw_balance) is not int or raw_balance < 0):
++            raise ValueError("Invalid Flow credits balance")
++        credits = int(raw_balance) if raw_balance is not None else 0
+         return {
+             "credits": credits,
+             "userPaygateTier": (
+diff --git a/tests/test_connect_verified.py b/tests/test_connect_verified.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_connect_verified.py
+@@ -0,0 +1,228 @@
++"""Connecting a Flow account must verify the real identity before saving it."""
++
++import asyncio
++import tempfile
++import unittest
++from datetime import datetime, timedelta, timezone
++from pathlib import Path
++from unittest.mock import AsyncMock, MagicMock, patch
++
++import httpx
++from fastapi import FastAPI
++
++from src.api import admin
++from src.core.database import Database
++from src.core.models import Token
++from src.services.flow_current import CurrentFlowClientMixin
++from src.services.token_manager import TokenManager
++
++
++class ConnectVerifiedTests(unittest.IsolatedAsyncioTestCase):
++    async def asyncSetUp(self):
++        directory = tempfile.TemporaryDirectory()
++        self.addCleanup(directory.cleanup)
++        self.db = Database(str(Path(directory.name) / "flow.db"))
++        await self.db.init_db()
++        self.flow = MagicMock()
++        self.flow.st_to_at = AsyncMock(return_value={
++            "access_token": "verified-access",
++            "expires": "2099-01-01T00:00:00Z",
++            "credits": 42,
++        })
++        self.flow.get_credits = AsyncMock(return_value={"credits": 42})
++        self.flow.create_project = AsyncMock(return_value="verified-project")
++        self.manager = TokenManager(self.db, self.flow)
++        self.manager.detect_account_identity = AsyncMock(return_value={
++            "email": "Somebody@Example.com",
++            "google_cookies": "verified-snapshot",
++            "st": "verified-session",
++        })
++        self.manager._get_project_pool_size = lambda: 1
++        dependencies = patch.multiple(
++            admin, db=self.db, token_manager=self.manager, concurrency_manager=None,
++            active_admin_tokens={"test-admin"},
++        )
++        dependencies.start()
++        self.addCleanup(dependencies.stop)
++        app = FastAPI()
++        app.include_router(admin.router)
++        self.http = httpx.AsyncClient(
++            transport=httpx.ASGITransport(app=app), base_url="http://localhost"
++        )
++        self.addAsyncCleanup(self.http.aclose)
++
++    async def connect(self, *, authenticated=True, **overrides):
++        return await self.http.post(
++            "/api/tokens/connect-verified",
++            json={"google_cookies": "browser-snapshot",
++                  "expected_email": " somebody@example.com ", **overrides},
++            headers={"Authorization": "Bearer test-admin"} if authenticated else {},
++        )
++
++    async def test_requires_admin_and_does_not_echo_validation_input(self):
++        self.assertEqual((await self.connect(authenticated=False)).status_code, 401)
++        response = await self.connect(google_cookies=["secret-cookie"])
++        self.assertEqual(response.status_code, 400)
++        self.assertNotIn("secret-cookie", response.text)
++        self.manager.detect_account_identity.assert_not_awaited()
++        self.assertEqual(await self.manager.get_all_tokens(), [])
++
++    async def test_identity_mismatch_and_placeholder_are_never_written(self):
++        for email in ("another@example.com", "account-example@flow.local"):
++            self.manager.detect_account_identity.return_value["email"] = email
++            self.assertEqual((await self.connect()).status_code, 409)
++        self.flow.st_to_at.assert_not_awaited()
++        self.assertEqual(await self.manager.get_all_tokens(), [])
++
++    async def test_conversion_must_not_override_verified_identity(self):
++        self.flow.st_to_at.return_value["user"] = {"email": "different@example.com"}
++        self.assertEqual((await self.connect()).status_code, 409)
++        self.flow.create_project.assert_not_awaited()
++        self.assertEqual(await self.manager.get_all_tokens(), [])
++
++    async def test_simultaneous_connections_share_one_record(self):
++        first, second = await asyncio.gather(self.connect(), self.connect())
++        self.assertEqual(first.status_code, 200)
++        self.assertEqual(second.json(), first.json())
++        stored, = await self.manager.get_all_tokens()
++        self.assertEqual(first.json(), {"success": True, "token": {
++            "id": stored.id, "email": "somebody@example.com", "credits": 42,
++        }})
++        self.assertEqual(stored.google_cookies, "verified-snapshot")
++        self.flow.create_project.assert_awaited_once()
++
++    async def test_reconnect_preserves_settings_and_disablement(self):
++        token_id = await self.db.add_token(Token(
++            st="old-session", at="old-access", name="Somebody",
++            email="somebody@example.com", login_account="somebody@example.com",
++            google_cookies="old-snapshot", credits=19, is_active=False,
++            image_enabled=False, image_concurrency=5, video_concurrency=3,
++            auto_refresh_enabled=False, refresh_interval_minutes=45,
++            remark="keep", at_expires=datetime.now(timezone.utc) + timedelta(days=1),
++            current_project_id="keep-project",
++        ))
++        await self.db.update_token(token_id, ban_reason="429_rate_limit")
++        response = await self.connect()
++        self.assertEqual(response.status_code, 200)
++        self.assertEqual(response.json()["token"]["id"], token_id)
++        stored = await self.manager.get_token(token_id)
++        self.assertEqual(stored.google_cookies, "verified-snapshot")
++        self.assertEqual(stored.credits, 42)
++        self.assertFalse(stored.is_active)
++        self.assertFalse(stored.image_enabled)
++        self.assertFalse(stored.auto_refresh_enabled)
++        self.assertEqual(stored.refresh_interval_minutes, 45)
++        self.assertEqual((stored.image_concurrency, stored.video_concurrency), (5, 3))
++        self.assertEqual(stored.ban_reason, "429_rate_limit")
++        self.assertEqual(stored.current_project_id, "keep-project")
++        self.assertEqual(stored.remark, "keep")
++        self.flow.create_project.assert_not_awaited()
++
++    async def credits(self, *, authenticated=True, **payload):
++        return await self.http.post(
++            "/api/tokens/credits-verified",
++            json={"expected_email": " Somebody@Example.com ", **payload},
++            headers={"Authorization": "Bearer test-admin"} if authenticated else {},
++        )
++
++    async def add_credits_account(self, **overrides):
++        return await self.db.add_token(Token(**{
++            "st": "stored-session", "at": "stored-access", "credits": 19,
++            "email": "somebody@example.com", "login_account": "somebody@example.com",
++            "google_cookies": "stored-cookie", **overrides,
++        }))
++
++    async def test_credits_returns_real_zero_and_can_bind_legacy_gateway(self):
++        token_id = await self.add_credits_account()
++        self.flow.get_credits.return_value = {"credits": 0}
++        for payload in ({"id": token_id}, {}):
++            response = await self.credits(**payload)
++            self.assertEqual(response.status_code, 200)
++            self.assertEqual(response.json(), {"success": True, "token": {
++                "id": token_id, "email": "somebody@example.com", "credits": 0,
++            }})
++            self.manager.detect_account_identity.assert_awaited_with("stored-cookie", proxy_url="")
++            self.flow.get_credits.assert_awaited_with(
++                "stored-access", google_cookies="verified-snapshot", raise_on_error=True,
++            )
++        self.assertEqual((await self.db.get_token(token_id)).credits, 19)
++        self.flow.create_project.assert_not_awaited()
++        self.flow.st_to_at.assert_not_awaited()
++
++    async def test_credits_authorization_and_sanitized_input(self):
++        token_id = await self.add_credits_account()
++        self.assertEqual((await self.credits(id=token_id, authenticated=False)).status_code, 401)
++        for bad_id in (0, -1, None, True, 1.0, "secret-input", 2**63):
++            response = await self.credits(id=bad_id)
++            self.assertEqual(response.status_code, 400)
++            self.assertNotIn("secret-input", response.text)
++        response = await self.credits(id=token_id, expected_email="unknown@flow.local")
++        self.assertEqual(response.status_code, 400)
++        self.flow.get_credits.assert_not_awaited()
++
++    async def test_credits_rejects_missing_mismatched_and_disabled_records(self):
++        token_id = await self.add_credits_account()
++        self.assertEqual((await self.credits(id=token_id + 1)).status_code, 404)
++        self.assertEqual((await self.credits(id=token_id, expected_email="different@example.com")).status_code, 409)
++        await self.db.update_token(token_id, login_account="other@example.com")
++        self.assertEqual((await self.credits()).status_code, 409)
++        await self.db.update_token(token_id, login_account="somebody@example.com", is_active=False)
++        self.assertEqual((await self.credits(id=token_id)).status_code, 409)
++        self.manager.detect_account_identity.assert_not_awaited()
++        self.flow.get_credits.assert_not_awaited()
++
++    async def test_credits_rejects_ambiguous_legacy_identity_even_with_an_id(self):
++        token_id = await self.add_credits_account()
++        token = await self.db.get_token(token_id)
++        duplicate = token.model_copy(update={"id": token_id + 1, "is_active": False})
++        with patch.object(self.manager, "get_all_tokens", AsyncMock(return_value=[token, duplicate])):
++            self.assertEqual((await self.credits()).status_code, 409)
++            self.assertEqual((await self.credits(id=token_id)).status_code, 409)
++        self.flow.get_credits.assert_not_awaited()
++
++    async def test_credits_revalidates_remote_identity_before_balance(self):
++        token_id = await self.add_credits_account()
++        self.manager.detect_account_identity.return_value["email"] = "other@example.com"
++        self.assertEqual((await self.credits(id=token_id)).status_code, 409)
++        self.flow.get_credits.assert_not_awaited()
++
++    async def test_credits_does_not_turn_remote_errors_or_bad_payload_into_zero(self):
++        token_id = await self.add_credits_account()
++        for result in ({}, {"credits": None}, {"credits": False}, {"credits": -1}):
++            self.flow.get_credits.return_value = result
++            self.assertEqual((await self.credits(id=token_id)).status_code, 502)
++        self.flow.get_credits.side_effect = RuntimeError("secret-upstream-diagnostic")
++        response = await self.credits(id=token_id)
++        self.assertEqual(response.status_code, 502)
++        self.assertNotIn("secret-upstream-diagnostic", response.text)
++
++    async def test_credits_rejects_removed_disabled_or_replaced_session_during_read(self):
++        for action, status in (("replace", 409), ("disable", 409), ("delete", 404)):
++            with self.subTest(action=action):
++                token_id = await self.add_credits_account()
++
++                async def update_during_read(*args, **kwargs):
++                    if action == "replace":
++                        await self.db.update_token(token_id, google_cookies="different-cookie")
++                    elif action == "disable":
++                        await self.db.update_token(token_id, is_active=False)
++                    else:
++                        await self.db.delete_token(token_id)
++                    return {"credits": 42}
++
++                self.flow.get_credits.side_effect = update_during_read
++                response = await self.credits(id=token_id)
++                self.assertEqual(response.status_code, status)
++                self.assertNotIn('"credits":42', response.text)
++                if action != "delete":
++                    await self.db.delete_token(token_id)
++
++    async def test_strict_credits_rpc_requires_an_explicit_nonnegative_integer(self):
++        client = MagicMock()
++        client._current_rpc = AsyncMock()
++        for malformed in (None, {}, [], [True], [2.25], [-1]):
++            client._current_rpc.return_value = malformed
++            with self.assertRaises(ValueError):
++                await CurrentFlowClientMixin.get_credits(client, raise_on_error=True)
++        client._current_rpc.return_value = [0]
++        self.assertEqual((await CurrentFlowClientMixin.get_credits(client, raise_on_error=True))["credits"], 0)

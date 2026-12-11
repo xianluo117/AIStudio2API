@@ -647,6 +647,7 @@ onUnmounted(() => {
             :loading="loading.accounts"
             :error="errors.accounts"
             :chrome-import="status?.chrome_import ?? false"
+            :flow-enabled="status?.flow_enabled ?? false"
             :camoufox="status?.camoufox"
             :models="catalogModels"
             :cooldowns="cooldowns"

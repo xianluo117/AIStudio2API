@@ -299,7 +299,7 @@ func runServer(ctx context.Context, cfg config.Config, manager *runtimeManager, 
 	}
 	manager.previewAddress = previewListener.Addr().String()
 	manager.settings.Store(requestSettingsOf(manager.currentConfig()))
-	apiHandler := api.NewHandler(manager, api.Config{
+	apiConfig := api.Config{
 		APIKeys: manager.currentAPIKey, APIKeyState: manager.currentAPIKeyState, Admin: manager, Ledger: manager.ledger, Prompts: manager.prompts, Updates: updater,
 		AdminAuthEnabled: cfg.AdminAuthEnabled, AdminUsername: cfg.AdminUsername, AdminPassword: cfg.AdminPassword,
 		AdminSessionPath: filepath.Join("runtime", "admin-sessions.json"),
@@ -307,7 +307,14 @@ func runServer(ctx context.Context, cfg config.Config, manager *runtimeManager, 
 		ResponseModes: manager.responseModes, WaitLaunch: manager.WaitLaunch,
 		SearchSettings: manager.searchSettings, EgressProxy: manager.egressProxy, States: manager.states,
 		PickPath: manager.pickPath, VoicesDir: filepath.Join("runtime", "voices"),
-	})
+	}
+	if manager.flow != nil {
+		apiConfig.FlowImages = manager.flow.client.GenerateImage
+		apiConfig.FlowVideo = manager.flow.client.GenerateVideo
+		apiConfig.FlowContext = manager.lifecycle
+		apiConfig.FlowAPIKeys = manager.flow.keys
+	}
+	apiHandler := api.NewHandler(manager, apiConfig)
 	server := &http.Server{
 		Handler:           rootHandler(apiHandler),
 		ReadHeaderTimeout: 10 * time.Second,

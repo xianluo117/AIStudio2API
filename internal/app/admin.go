@@ -35,6 +35,7 @@ type runtimeAdmin struct {
 	service     *trackedService
 	requests    *requestRegistry
 	login       aistudio.IsolatedLoginDriver
+	flow        *flowBackend
 	workers     *accountWorkerManager
 	configPath  string
 	config      config.Config
@@ -128,6 +129,7 @@ func (admin *runtimeAdmin) Status(context.Context) (api.AdminStatus, error) {
 		Accounts:       counts,
 		Camoufox:       camoufoxnative.PreparationState(),
 		ChromeImport:   chromeauth.Supported,
+		FlowEnabled:    admin.flow != nil,
 	}
 	if step, since := admin.service.Step(); step != "" {
 		status.Transition, status.TransitionSince = step, &since
@@ -136,11 +138,11 @@ func (admin *runtimeAdmin) Status(context.Context) (api.AdminStatus, error) {
 }
 
 // adminAccountsSnapshot 返回账户池脱敏状态与 store 中无法载入的账户目录
-func adminAccountsSnapshot(pool *aistudio.AccountPool, store *aistudio.AccountStore) []api.AdminAccount {
+func adminAccountsSnapshot(pool *aistudio.AccountPool, store *aistudio.AccountStore, flow *flowBackend) []api.AdminAccount {
 	statuses := pool.AdminStatus()
 	accounts := make([]api.AdminAccount, 0, len(statuses))
 	for _, status := range statuses {
-		accounts = append(accounts, adminAccountDTO(status))
+		accounts = append(accounts, flow.withAccount(pool, adminAccountDTO(status)))
 	}
 	if store != nil {
 		for _, failure := range store.Failures() {
@@ -152,7 +154,7 @@ func adminAccountsSnapshot(pool *aistudio.AccountPool, store *aistudio.AccountSt
 
 // Accounts 返回各账户的状态，无法载入的账户目录列为不可用，原因写明出错的文件
 func (admin *runtimeAdmin) Accounts(context.Context) ([]api.AdminAccount, error) {
-	return adminAccountsSnapshot(admin.pool, admin.store), nil
+	return adminAccountsSnapshot(admin.pool, admin.store, admin.flow), nil
 }
 
 // AccountExits 并发查询各账户出口代理的公网 IP 与地理位置，每个代理一行，查询失败的代理带原因
@@ -252,11 +254,12 @@ func (admin *runtimeAdmin) CreateAccount(ctx context.Context, input api.AccountC
 		return target, account, nil
 	}
 	result, err := admin.login.Login(ctx, aistudio.IsolatedLoginRequest{
-		Directory: directory,
-		Proxy:     admin.effectiveProxy(accountConfig.Proxy),
-		Locale:    accountConfig.Locale,
-		Timezone:  accountConfig.Timezone,
-		View:      view,
+		Directory:   directory,
+		Proxy:       admin.effectiveProxy(accountConfig.Proxy),
+		Locale:      accountConfig.Locale,
+		Timezone:    accountConfig.Timezone,
+		View:        view,
+		FlowConnect: admin.flowConnect(input.FlowConnect, func() string { return savedID }),
 		OnLoggedIn: func(saveCtx context.Context, logged aistudio.IsolatedLoginResult) error {
 			target, account, saveErr := saveAccount(saveCtx, logged)
 			if saveErr != nil {
@@ -278,6 +281,7 @@ func (admin *runtimeAdmin) CreateAccount(ctx context.Context, input api.AccountC
 	if err != nil {
 		return api.AdminAccount{}, err
 	}
+	admin.finishFlowLogin(savedID, input.FlowConnect, result.FlowError)
 	if result.CloseError != "" {
 		admin.requests.logStage(cmp.Or(savedLabel, "auth"), "WARN", api.LogStage{Name: "账户添加"}, "关闭 Camoufox 失败", "error", result.CloseError)
 	}
@@ -1112,7 +1116,7 @@ func (admin *runtimeAdmin) DeleteAccount(ctx context.Context, accountID string) 
 	return nil
 }
 
-func (admin *runtimeAdmin) LoginAccount(ctx context.Context, accountID string, view *camoufoxnative.LiveView) (_ api.AdminAccount, err error) {
+func (admin *runtimeAdmin) LoginAccount(ctx context.Context, accountID string, view *camoufoxnative.LiveView, connectFlow bool) (_ api.AdminAccount, err error) {
 	account, err := admin.pool.Account(accountID)
 	if err != nil {
 		return api.AdminAccount{}, accountOperationError(err)
@@ -1136,6 +1140,13 @@ func (admin *runtimeAdmin) LoginAccount(ctx context.Context, accountID string, v
 	api.ReportTaskStep(ctx, api.TaskStepLogin)
 	request := admin.loginRequest(account, directory)
 	request.View = view
+	var studioSaved bool
+	request.FlowConnect = admin.flowConnect(connectFlow, func() string {
+		if studioSaved {
+			return accountID
+		}
+		return ""
+	})
 	saveAccount := func(saveCtx context.Context, logged aistudio.IsolatedLoginResult) (*runtimeAdmin, *aistudio.Account, error) {
 		if !strings.EqualFold(strings.TrimSpace(logged.Email), account.ID) {
 			return nil, nil, invalidAccount(fmt.Errorf("登录邮箱与账户不一致: %s", logged.Email))
@@ -1161,6 +1172,7 @@ func (admin *runtimeAdmin) LoginAccount(ctx context.Context, accountID string, v
 		if saveErr != nil {
 			return saveErr
 		}
+		studioSaved = true
 		target.publishRuntimeSnapshot(target.lifecycle)
 		return nil
 	}
@@ -1171,6 +1183,9 @@ func (admin *runtimeAdmin) LoginAccount(ctx context.Context, accountID string, v
 	result, err := admin.login.Login(ctx, request)
 	if err != nil {
 		return api.AdminAccount{}, err
+	}
+	if studioSaved {
+		admin.finishFlowLogin(accountID, connectFlow, result.FlowError)
 	}
 	if result.CloseError != "" {
 		admin.requests.logStage(label, "WARN", api.LogStage{Name: "账户登录"}, "关闭 Camoufox 失败", "error", result.CloseError)
@@ -1618,7 +1633,7 @@ func (admin *runtimeAdmin) publishRuntimeSnapshot(ctx context.Context) api.Admin
 
 func (admin *runtimeAdmin) account(accountID string) (api.AdminAccount, error) {
 	if status, ok := admin.pool.AdminAccountStatus(accountID); ok {
-		return adminAccountDTO(status), nil
+		return admin.withFlow(adminAccountDTO(status)), nil
 	}
 	return api.AdminAccount{}, accountOperationError(fmt.Errorf("%w: %s", aistudio.ErrAccountNotFound, accountID))
 }

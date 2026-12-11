@@ -44,6 +44,8 @@ type LoginOptions struct {
 	OnVerifyStep func(string)
 	// VerifyPollInterval 是停在验证页时定时自动再核对的间隔，不大于 0 时默认 10 秒
 	VerifyPollInterval time.Duration
+	// FlowConnect 接收仅用于 Flow 的 Cookie 快照并验证账号身份，不为空才追加 Flow 登录。
+	FlowConnect func(ctx context.Context, studioEmail string, cookieJSON []byte) error
 }
 
 // LoginResult 返回隔离浏览器导出的 Playwright storage state
@@ -57,6 +59,7 @@ type LoginResult struct {
 	Saved               bool
 	VerificationPending bool
 	VerificationError   string
+	FlowError           error
 }
 
 // VerifyOptions 定义在隔离 Camoufox 中打开已有账户验证页的环境与核对回调
@@ -163,6 +166,14 @@ func Login(ctx context.Context, options LoginOptions) (result LoginResult, err e
 		PageURL:          pageURL,
 		VerifiedAt:       time.Now().UTC(),
 		DriveError:       errorText(driveErr),
+	}
+	if options.FlowConnect != nil {
+		// 在已有 Studio 保存和验证逻辑返回后执行；此时浏览器尚未关闭。
+		defer func() {
+			if err == nil {
+				result.FlowError = finishFlowLogin(loginCtx, options, result, session.connectFlow)
+			}
+		}()
 	}
 	if options.OnLoggedIn == nil {
 		return result, nil
